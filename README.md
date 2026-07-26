@@ -1,260 +1,152 @@
-# 🤖 AI Code Review Bot
+# AI Code Review Bot
 
-A production-grade **GitHub App** that runs AI-powered code review on every pull
-request using the **Claude API**. It fetches the PR diff, analyzes each changed
-file for bugs and vulnerabilities, and posts **inline review comments with
-suggested fixes** — then approves or requests changes automatically.
+[![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![CI](https://github.com/thanvish21/ai-code-review-bot/actions/workflows/ci.yml/badge.svg)](https://github.com/thanvish21/ai-code-review-bot/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-Built with **Python + FastAPI**, **Celery + Redis** for async processing, a
-**React** dashboard, and **PostgreSQL** for persistence.
+A GitHub App that reviews every pull request with the Claude API. It fetches the PR diff, analyses each changed file for bugs and vulnerabilities, posts inline comments with one-click suggested fixes, and approves or requests changes based on a configurable severity threshold.
 
----
+## The problem
 
-## Features
+Most LLM review bots fail the same way: the model reports a real issue but attaches it to a line that isn't in the diff, and GitHub rejects the comment — or worse, it lands on unrelated code. This one treats the model's output as untrusted. Claude is called with **forced tool-use** so findings arrive as structured data, then every finding is validated against the parsed diff before anything is posted: findings in disabled categories are dropped, lines that are off by up to 3 are snapped to the nearest commentable line, and anything outside the diff is discarded rather than posted blindly.
 
-### Review engine (Claude)
-- Analyzes each changed file with full PR context: title, description, linked issues
-- Detects: **logic bugs, null-pointer risks, SQL injection, XSS, command injection,
-  hardcoded secrets, N+1 queries, missing error handling, race conditions,
-  performance issues**
-- **Language-aware rules** for Python, JavaScript, TypeScript, Go, and Java
-- Three **severity levels**: `critical` (blocks merge), `warning`, `suggestion`
-- Generates **inline comments at exact line numbers** + GitHub `suggestion` blocks
-  (one-click apply) + an **overall PR summary**
-- Forced **structured output** via Claude tool-use → validated against the real diff
-  (findings on non-commentable lines are snapped or dropped, never posted blindly)
-
-### GitHub App
-- Webhook server handling `pull_request.opened`, `pull_request.synchronize`,
-  `push`, and `installation` events
-- **HMAC-SHA256 signature verification** on every delivery
-- GitHub App auth: JWT → installation access token (auto-refreshed)
-- Posts a single atomic **review** (`APPROVE` / `REQUEST_CHANGES` / `COMMENT`)
-  plus a **check run** to gate merges
-- Custom **unified-diff parser** mapping every line to new-file line numbers and
-  diff positions
-- **Redis + Celery** queue so large PRs process asynchronously without blocking webhooks
-- Commit-SHA dedupe — never reviews the same commit twice
-
-### Dashboard (React + FastAPI)
-- Repos with the app installed
-- PR review history with metrics: issues found, bugs caught, decision, duration
-- Per-review detail with every finding and suggested fix
-- Config page: enable/disable rule categories, block threshold, clean-review posting
-- Webhook delivery logs with signature/processing status
-
-### Analytics
-- Most common issues, issues per language, issues per severity
-- Bugs caught, estimated time saved, average review time
-
----
-
-## Architecture
-
-```
-                 ┌──────────────┐     webhook (HMAC verified)
-   GitHub  ─────▶│  FastAPI app │──────────────┐
-   PR event      │  /webhooks   │              │
-                 └──────┬───────┘              ▼
-                        │              ┌─────────────────┐
-                        │  enqueue     │  Celery worker  │
-                        ├─────────────▶│  process_review │
-                        │   (Redis)    └────────┬────────┘
-                        │                       │ 1. fetch diff (GitHub API)
-                 ┌──────▼───────┐               │ 2. parse unified diff
-                 │  PostgreSQL  │◀──────────────┤ 3. Claude review (tool-use)
-                 │ reviews,     │   persist     │ 4. validate findings vs diff
-                 │ comments,    │               │ 5. post review + check run
-                 │ configs,     │               ▼
-                 │ webhook_logs │        ┌──────────────┐
-                 └──────┬───────┘        │  GitHub PR   │ inline comments,
-                        │                │  review API  │ summary, approve/block
-                 ┌──────▼───────┐        └──────────────┘
-                 │ React        │  REST /api/*
-                 │ dashboard    │◀───────  repos · reviews · analytics · logs
-                 └──────────────┘
-```
-
-### Project layout
-```
-backend/
-  config.py            settings (env / .env)
-  database.py          SQLAlchemy engine + session
-  models.py            repos, configs, reviews, comments, webhook logs
-  schemas.py           Pydantic I/O + AI review contract
-  github/
-    client.py          App auth, fetch diff, post reviews/check-runs
-    diff_parser.py     unified diff → structured hunks/lines
-  ai/
-    reviewer.py        Claude engine + finding validation
-    prompts.py         system prompt + forced tool schema
-    rules.py           rule catalogue + language detection/hints
-  webhooks/
-    router.py          signature verify + dispatch
-    handlers.py        event → review row → queued task
-  tasks/
-    celery_app.py      Celery config
-    review_tasks.py    end-to-end review pipeline
-  api/                 repos · reviews · analytics · webhook_logs
-  tests/               pytest suite
-dashboard/             React + Vite + TypeScript
-.github/workflows/ci.yml   matrix CI (Python 3.10/3.11/3.12)
-```
-
----
-
-## Installation
+## Quick start
 
 ### 1. Create the GitHub App
-1. **Settings → Developer settings → GitHub Apps → New GitHub App**
-2. **Webhook URL**: `https://<your-host>/webhooks/github`
-3. **Webhook secret**: a long random string (save it)
-4. **Permissions**:
-   - Pull requests: **Read & write**
-   - Contents: **Read-only**
-   - Checks: **Read & write** (optional, for merge gating)
-   - Metadata: **Read-only**
-5. **Subscribe to events**: Pull request, Push, Installation
-6. Generate a **private key** (`.pem`) and download it
-7. Note the **App ID**, then **Install** the app on your repos
+
+Settings → Developer settings → GitHub Apps → New GitHub App.
+
+- **Webhook URL:** `https://<your-host>/webhooks/github`
+- **Webhook secret:** a long random string
+- **Permissions:** Pull requests *Read & write*, Contents *Read-only*, Checks *Read & write* (for merge gating), Metadata *Read-only*
+- **Subscribe to:** Pull request, Push, Installation
+- Generate and download a private key (`.pem`), note the **App ID**, then install the app on your repos
 
 ### 2. Configure
+
 ```bash
 cp .env.example .env
-# fill in GITHUB_APP_ID, GITHUB_WEBHOOK_SECRET, ANTHROPIC_API_KEY,
-# and point GITHUB_APP_PRIVATE_KEY_PATH at your downloaded .pem
+# set GITHUB_APP_ID, GITHUB_WEBHOOK_SECRET, ANTHROPIC_API_KEY
+# point GITHUB_APP_PRIVATE_KEY_PATH at your .pem
 ```
 
-### 3. Run with Docker (recommended)
+### 3. Run
+
 ```bash
-# place your GitHub App key at ./github-app.private-key.pem
-docker compose up --build
-# API → http://localhost:8000   (Swagger at /docs)
+# Docker — Postgres + Redis + API + Celery worker
+# place your key at ./github-app.private-key.pem first
+docker compose up --build     # API on http://localhost:8000, Swagger at /docs
 ```
 
-This starts **Postgres**, **Redis**, the **FastAPI** server, and a **Celery worker**.
+Or locally:
 
-### 4. Run locally (without Docker)
 ```bash
 python -m venv .venv && source .venv/bin/activate
 pip install -e ".[dev]"
 
-# terminal 1 — API
-uvicorn backend.main:app --reload
-
-# terminal 2 — worker (needs Redis running)
-celery -A backend.tasks.celery_app worker --loglevel=info
-
-# terminal 3 — dashboard
-cd dashboard && npm install && npm run dev   # http://localhost:5173
+uvicorn backend.main:app --reload                              # terminal 1
+celery -A backend.tasks.celery_app worker --loglevel=info      # terminal 2 (needs Redis)
+cd dashboard && npm install && npm run dev                     # terminal 3 → :5173
 ```
 
-### 5. Expose your local webhook (dev)
-```bash
-# any tunnel works; point the App's webhook URL at it
-ngrok http 8000     # → https://xxxx.ngrok.app/webhooks/github
+For local webhook delivery, tunnel port 8000 (`ngrok http 8000`) and point the App's webhook URL at the tunnel. Open a PR and the bot posts its review.
+
+## How a review works
+
+```
+                 ┌──────────────┐   webhook (HMAC-SHA256 verified)
+   GitHub  ─────▶│  FastAPI     │──────────────┐
+   PR event      │  /webhooks   │              │
+                 └──────┬───────┘              ▼
+                        │  enqueue      ┌─────────────────┐
+                        ├──────────────▶│  Celery worker  │
+                        │   (Redis)     └────────┬────────┘
+                 ┌──────▼───────┐                │ 1. fetch diff (GitHub API)
+                 │  PostgreSQL  │◀───────────────┤ 2. parse unified diff
+                 │  repos       │    persist     │ 3. Claude review (tool-use)
+                 │  reviews     │                │ 4. validate findings vs diff
+                 │  comments    │                │ 5. post review + check run
+                 │  configs     │                ▼
+                 │  webhook_logs│         ┌──────────────┐
+                 └──────┬───────┘         │  GitHub PR   │
+                        │  REST /api/*    │  review API  │
+                 ┌──────▼───────┐         └──────────────┘
+                 │ React        │
+                 │ dashboard    │
+                 └──────────────┘
 ```
 
-Open a PR → within seconds the bot posts inline comments and a summary review.
+1. Webhook arrives, HMAC-SHA256 signature is verified against `GITHUB_WEBHOOK_SECRET`, delivery is logged.
+2. `pull_request.opened` / `synchronize` upserts the repo, creates a `Review` row, queues a Celery task. Commit SHAs are deduped so the same commit is never reviewed twice.
+3. The worker authenticates as the App (JWT → installation access token) and fetches the diff.
+4. A hand-written unified-diff parser maps every line to its new-file line number and diff position, tracking which lines are actually commentable.
+5. Claude is called with a forced tool schema and language-specific hints, returning structured findings plus a summary.
+6. Findings are validated against the diff — category gating, line snapping, out-of-diff removal.
+7. One atomic review is posted: inline comments with GitHub `suggestion` blocks, plus a summary. The event is `REQUEST_CHANGES` / `COMMENT` / `APPROVE` depending on whether any finding meets the repo's block threshold.
+8. A check run is posted for optional merge gating, and everything is persisted for the dashboard.
 
----
+**Rule categories** (`backend/ai/rules.py`): `bug`, `null_safety`, `security`, `secrets`, `performance`, `error_handling`, `concurrency`, `maintainability`, and `style` — the last off by default as too noisy. Each is toggleable per repo. Language detection covers 17 extensions, with sharpened prompt guidance for Python, JavaScript/TypeScript, Go, and Java. Severity is `critical` / `warning` / `suggestion`.
 
-## Configuration reference
+**Dashboard** (React + Vite + TypeScript): installed repos, review history with issue counts and durations, per-review findings detail, a per-repo config page for rule categories and block threshold, and webhook delivery logs.
+
+## Layout
+
+```
+backend/
+  config.py         pydantic-settings config (env / .env)
+  database.py       SQLAlchemy engine + session
+  models.py         repositories, repo_configs, reviews, review_comments, webhook_logs
+  schemas.py        Pydantic I/O + the AI review contract
+  github/           App auth, diff/PR fetching, review + check-run posting, diff parser
+  ai/               Claude engine, finding validation, prompts, rule catalogue
+  webhooks/         signature verification, event dispatch, handlers
+  tasks/            Celery app + end-to-end review pipeline
+  api/              repos · reviews · analytics · webhook_logs
+  tests/            pytest suite
+dashboard/          React + Vite + TypeScript
+```
+
+## Tech stack
+
+FastAPI, Pydantic v2 + pydantic-settings, SQLAlchemy 2, Alembic, PostgreSQL (SQLite by default for local runs), Celery + Redis, httpx, `anthropic`, PyJWT with cryptography for App auth. Dashboard: React, Vite, TypeScript. Tooling: pytest (+ pytest-cov, respx), ruff, mypy.
+
+## Configuration
 
 | Variable | Default | Description |
 |---|---|---|
-| `GITHUB_APP_ID` | — | Your GitHub App ID |
+| `GITHUB_APP_ID` | `0` | GitHub App ID |
 | `GITHUB_APP_PRIVATE_KEY_PATH` | `./github-app.private-key.pem` | Path to the App private key |
-| `GITHUB_WEBHOOK_SECRET` | — | Shared secret for HMAC verification |
-| `ANTHROPIC_API_KEY` | — | Claude API key |
+| `GITHUB_WEBHOOK_SECRET` | empty | Shared secret for HMAC verification |
+| `ANTHROPIC_API_KEY` | empty | Claude API key |
 | `CLAUDE_MODEL` | `claude-opus-4-8` | Model used for reviews |
+| `CLAUDE_MAX_TOKENS` | `4096` | Per-review token cap |
+| `DATABASE_URL` | `sqlite:///./review.sqlite3` | Postgres in Docker |
 | `MAX_FILES_PER_REVIEW` | `40` | Cap on files reviewed per PR |
 | `MAX_FILE_ADDITIONS` | `1500` | Skip files with more added lines |
-| `IGNORE_GLOBS` | `*.lock,*.min.js,…` | Globs always skipped |
-| `POST_CLEAN_REVIEWS` | `true` | Comment even when no issues found |
+| `IGNORE_GLOBS` | `*.lock,*.min.js,*.svg,package-lock.json,yarn.lock,*.snap` | Always skipped |
+| `POST_CLEAN_REVIEWS` | `true` | Comment even when nothing is found |
 
-Per-repo overrides (enabled rule categories, block threshold) are editable from the
-dashboard **Config** page and stored in the `repo_configs` table.
+Per-repo overrides (enabled categories, block threshold) live in the `repo_configs` table and are editable from the dashboard.
 
----
-
-## Demo
-
-> Screenshots live in `docs/screenshots/`. Add your own after a first run:
-> dashboard overview, a PR with inline AI comments, and the config page.
-
-```
-docs/screenshots/
-  ├── dashboard-overview.png     # metrics: reviews, bugs caught, time saved
-  ├── pr-inline-comments.png     # Claude comments on a real PR
-  └── repo-config.png            # rule-category toggles
-```
-
-Example inline comment the bot posts:
-
-> 🔴 **CRITICAL · security** — SQL injection via string concatenation
->
-> User input `user` is concatenated directly into the query, allowing injection.
-> Use a parameterized query instead.
->
-> ```suggestion
->     q = "SELECT * FROM users WHERE name = ?"
->     cursor.execute(q, (user,))
-> ```
->
-> _🤖 Generated by AI Code Review_
-
----
-
-## Testing & quality
+## Tests
 
 ```bash
-pytest                 # unit + integration tests with coverage
-ruff check backend     # lint
-mypy backend           # type check
+pytest                 # 23 tests
+ruff check backend
+mypy backend
 ```
 
-**Latest run on this codebase:**
+The suite covers the diff parser (line-number mapping, additions/deletions, new-file detection, commentable-line tracking), the review engine's validation logic (category gating, line snapping, drop behaviour), `decide_event` severity mapping, and webhook signature verification plus event dispatch. `.github/workflows/ci.yml` runs ruff, mypy, and pytest across Python 3.10/3.11/3.12 with a Redis service container, plus a dashboard build job.
 
-| Metric | Value |
-|---|---|
-| Tests | **23 passed** |
-| Lint (ruff) | **All checks passed** |
-| Coverage | **60% overall** — diff parser 88%, models/schemas 100%, rules 100% |
-| Python versions (CI matrix) | 3.10, 3.11, 3.12 |
+## Status and limitations
 
-The suite covers the unified-diff parser (line-number mapping, additions/deletions,
-new-file detection, commentable lines), the review engine's finding validation
-(category gating, line snapping, drop logic), `decide_event` severity → GitHub event
-mapping, and webhook HMAC verification + event dispatch.
-
----
-
-## CI
-
-`.github/workflows/ci.yml` runs a **matrix across Python 3.10 / 3.11 / 3.12** with a
-Redis service container, executing ruff, mypy, and pytest, plus a separate job that
-builds the dashboard. To use a **self-hosted runner**, change `runs-on: ubuntu-latest`
-to `runs-on: self-hosted` (or add your runner's labels) in the `backend` job.
-
----
-
-## How a review works (pipeline)
-
-1. Webhook arrives → signature verified → logged
-2. `pull_request.opened/synchronize` → repo upserted, `Review` row created, task queued
-3. Celery worker fetches the PR diff via the GitHub API
-4. Diff parsed into files/hunks/lines with accurate new-file line numbers
-5. Claude is called with forced tool-use; returns structured findings + summary
-6. Findings validated against the actual diff (disabled categories dropped, off-by
-   lines snapped, out-of-diff lines removed)
-7. A single review is posted: inline comments + summary, with event
-   `REQUEST_CHANGES` / `COMMENT` / `APPROVE` based on the block threshold
-8. A check run is posted to optionally gate the merge
-9. Everything persisted for the dashboard and analytics
-
----
+- **No screenshots or usage metrics are published here.** `docs/screenshots/` is an empty placeholder — the review quality claims above describe what the code does, not measured results on a benchmark of real PRs.
+- **"Estimated time saved" in the analytics view is a constant multiplier per issue**, not a measurement. Treat it as a display convenience.
+- Review quality is bounded by what fits in one Claude call: files beyond `MAX_FILES_PER_REVIEW` and large files beyond `MAX_FILE_ADDITIONS` are skipped, and each file is analysed with PR context but without whole-repository context.
+- Findings that cannot be mapped to a commentable diff line are dropped, so a genuine issue on an unchanged line will not be reported.
+- The mypy step in CI is advisory (`|| true`); type errors do not fail the build.
+- Requires a GitHub App and an Anthropic API key to do anything — there is no offline demo mode.
 
 ## License
 
-MIT
+MIT — see [LICENSE](LICENSE).
